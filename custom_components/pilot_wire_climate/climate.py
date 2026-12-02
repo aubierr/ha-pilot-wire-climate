@@ -12,14 +12,14 @@ from homeassistant.components.climate import (ATTR_HVAC_MODE, PRESET_AWAY,
                                               PRESET_NONE, ClimateEntity,
                                               ClimateEntityFeature, HVACAction,
                                               HVACMode)
-from homeassistant.components.select import DOMAIN as SELECT_DOMAIN
 from homeassistant.components.select import SERVICE_SELECT_OPTION
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import (ATTR_ENTITY_ID, ATTR_TEMPERATURE, CONF_NAME,
+from homeassistant.const import (ATTR_ENTITY_ID, ATTR_TEMPERATURE,
+                                 ATTR_UNIT_OF_MEASUREMENT, CONF_NAME,
                                  CONF_UNIQUE_ID, STATE_UNAVAILABLE,
                                  STATE_UNKNOWN, UnitOfTemperature)
 from homeassistant.core import (Event, EventStateChangedData, HomeAssistant,
-                                State, callback)
+                                State, callback, split_entity_id)
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.device import async_entity_id_to_device
@@ -29,6 +29,7 @@ from homeassistant.helpers.event import async_track_state_change_event
 from homeassistant.helpers.reload import async_setup_reload_service
 from homeassistant.helpers.start import async_at_start
 from homeassistant.helpers.typing import ConfigType, DiscoveryInfoType
+from homeassistant.util.unit_conversion import TemperatureConverter
 
 from . import DOMAIN, PLATFORMS
 from .util import get_value_key
@@ -47,7 +48,7 @@ from .const import (CONF_ADDITIONAL_MODES,
                     SETPOINT_MAX,
                     SETPOINT_MIN,
                     SETPOINT_STEP,
-                    DEFAULT_DEFAULT_PRESET, VALUE_COMFORT, VALUE_COMFORT_1, VALUE_COMFORT_2, VALUE_ECO, VALUE_FROST, VALUE_OFF, VALUES_MAPPING)
+                    DEFAULT_DEFAULT_PRESET, VALUE_COMFORT, VALUE_COMFORT_1, VALUE_COMFORT_2, VALUE_ECO, VALUE_FROST, VALUE_OFF)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -324,11 +325,8 @@ class PilotWireClimate(ClimateEntity):
             features |= ClimateEntityFeature.TARGET_TEMPERATURE
         return features
 
-    def update(self) -> None:
-        """Update unit attributes."""
-
     @property
-    def hvac_action(self) -> str:
+    def hvac_action(self) -> HVACAction | None:
         """Return the current heating action from the power sensor."""
         value = None
         if self._cur_power is not None:
@@ -446,12 +444,13 @@ class PilotWireClimate(ClimateEntity):
         if self._cur_mode is None:
             return None
         value = get_value_key(self._cur_mode)
+        if value is None:
+            # Not a pilot wire order: report no preset rather than Comfort
+            return None
         if value in ADDITIONAL_VALUES and not self.additional_modes:
             return PRESET_COMFORT
         return next(
-            (preset for preset, v in PRESET_VALUES.items() if v == value),
-            PRESET_COMFORT,
-        )
+            preset for preset, v in PRESET_VALUES.items() if v == value)
 
     async def async_set_preset_mode(self, preset_mode: str) -> None:
         """Set preset mode."""
@@ -494,7 +493,8 @@ class PilotWireClimate(ClimateEntity):
             return HVACMode.OFF if self.preset_mode == PRESET_NONE else HVACMode.HEAT
         return None
 
-    async def _async_temp_changed(self, event: Event[EventStateChangedData]) -> None:
+    @callback
+    def _async_temp_changed(self, event: Event[EventStateChangedData]) -> None:
         """Handle temperature changes."""
         new_state = event.data["new_state"]
         if _is_missing(new_state):
@@ -504,7 +504,8 @@ class PilotWireClimate(ClimateEntity):
             self._async_update_temp(new_state)
         self.async_write_ha_state()
 
-    async def _async_power_changed(self, event: Event[EventStateChangedData]) -> None:
+    @callback
+    def _async_power_changed(self, event: Event[EventStateChangedData]) -> None:
         """Handle power changes."""
         new_state = event.data["new_state"]
         if _is_missing(new_state):
@@ -539,11 +540,17 @@ class PilotWireClimate(ClimateEntity):
             cur_temp = float(state.state)
             if not math.isfinite(cur_temp):
                 raise ValueError(f"Sensor has illegal state {state.state}")
+            # The entity works in °C: convert a sensor in °F or K
+            unit = state.attributes.get(ATTR_UNIT_OF_MEASUREMENT)
+            if unit in (UnitOfTemperature.FAHRENHEIT, UnitOfTemperature.KELVIN):
+                cur_temp = TemperatureConverter.convert(
+                    cur_temp, unit, UnitOfTemperature.CELSIUS)
             self._cur_temperature = cur_temp
         except ValueError as ex:
             _LOGGER.error("Unable to update from temperature sensor: %s", ex)
 
-    async def _async_humidity_changed(self, event: Event[EventStateChangedData]) -> None:
+    @callback
+    def _async_humidity_changed(self, event: Event[EventStateChangedData]) -> None:
         """Handle humidity changes."""
         new_state = event.data["new_state"]
         if _is_missing(new_state):
@@ -572,9 +579,12 @@ class PilotWireClimate(ClimateEntity):
         except ValueError as ex:
             _LOGGER.error("Unable to update from power sensor: %s", ex)
 
-    async def _async_set_mode_value(self, value):
+    async def _async_set_mode_value(self, value: str) -> None:
         data = {
             ATTR_ENTITY_ID: self.preset_entity_id,
             "option": value,
         }
-        await self.hass.services.async_call(SELECT_DOMAIN, SERVICE_SELECT_OPTION, data)
+        # select and input_select both have a select_option service, but each
+        # only targets its own entities
+        domain = split_entity_id(self.preset_entity_id)[0]
+        await self.hass.services.async_call(domain, SERVICE_SELECT_OPTION, data)
