@@ -3,7 +3,14 @@ name: Tests
 on:
   push:
   pull_request:
+  schedule:
+    - cron: "0 0 * * 1"
   workflow_dispatch:
+  # Called by the release workflow
+  workflow_call:
+
+permissions:
+  contents: read
 
 jobs:
   pytest:
@@ -13,6 +20,8 @@ jobs:
       - uses: "actions/setup-python@v7"
         with:
           python-version: "3.14"
+      - name: Check syntax
+        run: python -m compileall -q custom_components tests
       - name: Install dependencies
         run: pip install -r requirements_test.txt
       - name: Run tests
